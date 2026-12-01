@@ -378,7 +378,11 @@ import ServerRingCard from '../components/ServerRingCard.vue'
 import Footer from '../components/Footer.vue'
 import OsIcon from '../components/OsIcon.vue'
 import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
-import { fetchConfig, fetchServersAll, fetchServersAllWithProgress, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
+import {
+  createLiveSocket, fetchConfig, fetchDashboardProbeHistory, fetchServersAll,
+  fetchServersAllWithProgress, formatBytes, getFlagRegionCode, isServerOnline,
+  normalizeLiveSocketTimeoutMinutes
+} from '../utils/api.js'
 import { calcTrafficUsagePercent, getUsageColor } from '../composables/useServerCardData'
 import { getTitle, hasMultipleApiBases, getApiBases, getPublicAssetUrl } from '../utils/config'
 import { currentLang, useTranslation } from '../utils/i18n.js'
@@ -387,6 +391,7 @@ import { normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js
 import { normalizeDashboardView, normalizeDisplayMode, resolveDisplayMode } from '../utils/displayMode.js'
 import { getPlaybackElapsedMs, resolvePlaybackCursor } from '../utils/playback.js'
 import { acceptsSample, latestReportSample, mergeInventoryState, mergePendingSamples, metricPayload } from '../utils/stateOrder.js'
+import { createProbeHistoryRecovery, hasProbeSample, mergeProbeHistory, probeHistorySample } from '../utils/dashboardProbeHistory.js'
 import { getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from '../utils/themeOptions.js'
 import {
   CURRENCY_SYMBOLS,
@@ -746,6 +751,25 @@ const inventoryStates = new Map()
 let inventoryReady = false
 let pendingLiveMessages = []
 
+const probeHistoryRecovery = createProbeHistoryRecovery(fetchDashboardProbeHistory, (apiIndex, history) => {
+  if (!sysConfig.value.show_three_net_details) return
+  const source = getApiBases()[apiIndex]
+  const recovered = new Map(history.map(server => [server.id, server]))
+  servers.value = servers.value.map(server => {
+    const incoming = server.source === source && recovered.get(server.id)
+    return incoming ? { ...server, ...mergeProbeHistory(server, incoming, sysConfig.value.latency_window) } : server
+  })
+})
+
+const interruptProbeHistory = apiIndex => {
+  if (!inventoryReady || !sysConfig.value.show_three_net_details) return
+  const source = getApiBases()[apiIndex]
+  const checkpoints = servers.value.filter(server => server.source === source && hasProbeSample(server))
+    .map(server => ({ id: server.id, ts: getServerSampleTimestamp(server), reportInterval: server.report_interval }))
+    .filter(checkpoint => checkpoint.ts)
+  probeHistoryRecovery.interrupted(apiIndex, checkpoints)
+}
+
 const getServerReportTimestamp = (server, fallback = null) => {
   return normalizeMetricTimestamp(server?.report_timestamp ?? server?.last_updated, fallback)
 }
@@ -791,7 +815,7 @@ const toLiveSample = (serverId, data, timestamp, reportTs) => {
   }
 }
 
-const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = false, reportAgeMs = 0 } = {}) => {
+const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = false, reportAgeMs = 0, apiIndex } = {}) => {
   if (!serverId || !Array.isArray(samples) || samples.length === 0) return
 
   const normalized = samples
@@ -806,6 +830,11 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
   const currentDisplayTs = getServerDisplayTimestamp(current)
   const incoming = normalized.filter(sample => !currentTs || sample.ts > currentTs)
   if (incoming.length === 0) return
+
+  if (current && apiIndex !== undefined && sysConfig.value.show_three_net_details) {
+    const firstProbeSample = incoming.find(sample => hasProbeSample(sample.data))
+    if (firstProbeSample) probeHistoryRecovery.report(apiIndex, serverId, firstProbeSample.ts)
+  }
 
   const playbackStartTs = resolvePlaybackCursor(incoming[0].ts, currentDisplayTs, {
     replayCachedReport,
@@ -824,10 +853,10 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
   applyPlaybackSamplesForServer(serverId, playbackStartTs)
 }
 
-const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
+const queueLiveMessage = (msg, { replayCachedReport = false, apiIndex } = {}) => {
   if (!msg || !['batchUpdate', 'snapshot'].includes(msg.type)) return
   if (!inventoryReady) {
-    pendingLiveMessages.push({ message: msg, replayCachedReport })
+    pendingLiveMessages.push({ message: msg, replayCachedReport, apiIndex })
     if (pendingLiveMessages.length > 64) pendingLiveMessages.shift()
     return
   }
@@ -838,6 +867,9 @@ const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
       if (!latest || !current || !acceptsSample(current, latest.ts, latest.reportTs)) continue
       const pending = playbackBuffers.get(update.serverId) || []
       if (pending.some(sample => sample.ts > latest.ts)) continue
+      if (apiIndex !== undefined && sysConfig.value.show_three_net_details && hasProbeSample(latest.data)) {
+        probeHistoryRecovery.report(apiIndex, update.serverId, latest.ts)
+      }
       playbackBuffers.delete(update.serverId)
       applyServerSample(update.serverId, latest.data, latest.ts, latest.ts, latest.reportTs)
     }
@@ -864,7 +896,7 @@ const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
         data
       })
     }
-    queueLiveSamples(update.serverId, liveSamples, reportTs, { replayCachedReport, reportAgeMs })
+    queueLiveSamples(update.serverId, liveSamples, reportTs, { replayCachedReport, reportAgeMs, apiIndex })
   }
 }
 
@@ -890,12 +922,11 @@ const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null)
     timestamp: sampleTs
   }, displayTs, now.value)
 
-  if (idx >= 0) {
-    servers.value[idx] = { ...servers.value[idx], ...merged }
-    appliedLiveStates.set(serverId, { data: { ...data }, ts: sampleTs, reportTs: nextReportTs })
-  } else {
-    servers.value.push({ ...merged, name: serverId })
-  }
+  const history = sysConfig.value.show_three_net_details && hasProbeSample(data)
+    ? mergeProbeHistory(existing, probeHistorySample(data, sampleTs), sysConfig.value.latency_window, true)
+    : {}
+  servers.value[idx] = { ...existing, ...merged, ...history }
+  appliedLiveStates.set(serverId, { data: { ...data }, ts: sampleTs, reportTs: nextReportTs })
 }
 
 const applyPlaybackSamplesForServer = (serverId, displayTs = null) => {
@@ -1122,6 +1153,21 @@ const stopLiveSockets = () => {
   liveConnected.value = false
 }
 
+const dashboardLiveHandlers = (apiIndex, updateConnection, initialSnapshot = false) => {
+  let wasConnected = false
+  return {
+    initialSnapshot, replay: false,
+    timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
+    onMessage: msg => queueLiveMessage(msg, { apiIndex }),
+    onTimeout: () => { showLiveTimeoutModal.value = true },
+    onStatus: ({ connected }) => {
+      if (wasConnected && !connected) interruptProbeHistory(apiIndex)
+      wasConnected = !!connected
+      updateConnection(!!connected)
+    }
+  }
+}
+
 const startLiveSocket = () => {
   if (typeof document !== 'undefined' && document.hidden) {
     stopLiveSockets()
@@ -1143,30 +1189,9 @@ const startLiveSocket = () => {
 
   // 如果没有配置多个 API bases，使用原来的单连接方式
   if (!hasMultipleApiBases()) {
-    const handlers = {
-      initialSnapshot: true, replay: false,
-      timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
-      onTimeout: () => { showLiveTimeoutModal.value = true },
-      onStatus: ({ connected }) => { liveConnected.value = !!connected }
-    }
+    const handlers = dashboardLiveHandlers(0, connected => { liveConnected.value = connected }, true)
     const early = takeStartupLive(handlers)
     liveSockets = [early || createLiveSocket('all', handlers, 0, servers.value.map(server => server.id).filter(Boolean))]
-    return
-  }
-  if (bases.length === 0) {
-    const allIds = servers.value.map(s => s.id).filter(Boolean)
-    liveSockets = [createLiveSocket('all', {
-      replay: false,
-      timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
-      onTimeout: () => {
-        showLiveTimeoutModal.value = true
-      },
-      onStatus: ({ connected }) => {
-        liveConnected.value = !!connected
-      }
-    }, 0, allIds)]
     return
   }
 
@@ -1174,18 +1199,10 @@ const startLiveSocket = () => {
   liveSockets = bases.map((_, index) => {
     const ids = idsByIndex.get(index)
     if (!ids || ids.length === 0) return null
-    return createLiveSocket('all', {
-      replay: false,
-      timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
-      onTimeout: () => {
-        showLiveTimeoutModal.value = true
-      },
-      onStatus: ({ connected }) => {
-        const anyConnected = liveSockets.some(s => s && s.isConnected)
-        liveConnected.value = anyConnected
-      }
-    }, index, ids)
+    const handlers = dashboardLiveHandlers(index, () => {
+      liveConnected.value = liveSockets.some(s => s && s.isConnected)
+    })
+    return createLiveSocket('all', handlers, index, ids)
   }).filter(Boolean)
 }
 
@@ -1207,6 +1224,7 @@ const continueLiveConnection = () => {
 
 const handleVisibility = () => {
   if (document.hidden) {
+    getApiBases().forEach((_, index) => interruptProbeHistory(index))
     stopLiveSockets()
   } else if (showLiveTimeoutModal.value || liveConnectionClosedByUser) {
     return
@@ -1367,7 +1385,7 @@ onMounted(async () => {
   inventoryReady = true
   const queued = pendingLiveMessages
   pendingLiveMessages = []
-  for (const item of queued) queueLiveMessage(item.message, { replayCachedReport: item.replayCachedReport })
+  for (const { message, ...options } of queued) queueLiveMessage(message, options)
   if (!hasMultipleApiBases()) {
     const ids = servers.value.map(server => server.id).filter(Boolean)
     for (const socket of liveSockets) socket?.setServerIds?.(ids)
@@ -1383,6 +1401,7 @@ onMounted(async () => {
   }
   document.addEventListener('click', closeFilterMoreOnOutsideClick)
   if (hasMultipleApiBases()) startLiveSocket()
+  if (document.hidden) handleVisibility()
   document.addEventListener('visibilitychange', handleVisibility)
 
   // 每秒更新 now 变量，使相对时间实时刷新
@@ -1405,6 +1424,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  probeHistoryRecovery.dispose()
+  inventoryReady = false
   document.removeEventListener('visibilitychange', handleVisibility)
   document.removeEventListener('click', closeFilterMoreOnOutsideClick)
   window.removeEventListener('resize', scheduleFilterMeasurement)

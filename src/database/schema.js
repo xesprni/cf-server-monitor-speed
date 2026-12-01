@@ -1,6 +1,7 @@
 import { getAllServers, getLatestMetricsCache, setLatestMetricsCache, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration, clearAllCaches } from '../utils/cache.js';
 import { saveSiteOptions, debug, normalizeLongHistoryPoints, DEFAULT_LONG_HISTORY_POINTS } from '../utils/settings.js';
 import { attachDiskMetricsObject, flattenDiskMetrics, isDisabledProbeMetric, normalizeProbeMetricRow } from '../utils/metrics.js';
+import { dashboardProbePoint, DASHBOARD_PROBE_LANES } from '../utils/dashboardProbePoint.js';
 import { ensureServerOptimization, buildHistoryId, getServerHistoryInfo, getHistoryIdRange } from './indexOptimization.js';
 import { addHistoryColumns } from './updateDatabase.js';
 import {
@@ -23,8 +24,7 @@ let dbInitialized = false;
 
 const LOSS_AGG_COLUMNS = new Set(['loss_ct', 'loss_cu', 'loss_cm', 'loss_bd', 'loss_node_1', 'loss_node_2', 'loss_node_3', 'loss_node_4']);
 const DEFAULT_HISTORY_MAX_POINTS = 160;
-const LATENCY_NODE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
-const DASHBOARD_LATENCY_COLUMNS = LATENCY_NODE_FIELDS
+const DASHBOARD_LATENCY_COLUMNS = DASHBOARD_PROBE_LANES
   .flatMap(field => [`ping_${field}`, `loss_${field}`]);
 const dashboardLatencyHistoryCache = new Map();
 
@@ -329,52 +329,6 @@ export async function getMetricsHistory(
   return result;
 }
 
-function normalizeLatencyHistoryValue(value, metricType) {
-  if (isDisabledProbeMetric(value)) return false;
-  if (value === null || value === undefined || value === '') return null;
-
-  const number = Number(value);
-  if (!Number.isFinite(number)) return null;
-
-  if (metricType === 'loss') {
-    return Math.max(0, Math.min(100, Math.round(number)));
-  }
-  return number > 0 ? Math.round(number) : null;
-}
-
-function buildLatencyHistoryPoint(row, metricType, { includeEmpty = false } = {}) {
-  const timestamp = Number(row?.timestamp);
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-
-  const point = { ts: timestamp };
-  for (const field of LATENCY_NODE_FIELDS) {
-    const column = `${metricType}_${field}`;
-    if (!Object.prototype.hasOwnProperty.call(row, column)) continue;
-    const value = normalizeLatencyHistoryValue(row[column], metricType);
-    if (value !== null) point[field] = value;
-    else if (includeEmpty) point[field] = null;
-  }
-
-  return includeEmpty || Object.keys(point).length > 1 ? point : null;
-}
-
-function normalizeDashboardLatencyRows(rows, options = {}) {
-  const ping = [];
-  const loss = [];
-
-  for (const row of rows || []) {
-    const pingPoint = buildLatencyHistoryPoint(row, 'ping', options);
-    if (pingPoint) ping.push(pingPoint);
-
-    const lossPoint = buildLatencyHistoryPoint(row, 'loss', options);
-    if (lossPoint) loss.push(lossPoint);
-  }
-
-  ping.sort((a, b) => a.ts - b.ts);
-  loss.sort((a, b) => a.ts - b.ts);
-  return { ping, loss };
-}
-
 function parseDashboardLatencySample(row) {
   if (!row?.sample_json) return null;
   try {
@@ -385,21 +339,15 @@ function parseDashboardLatencySample(row) {
 }
 
 function normalizeDashboardLatencyWindow(sampleRows, { queryStart, intervalMs, points }) {
-  const rows = Array.from({ length: points }, (_, index) => {
+  const window = { ping: [], loss: [] };
+  for (let index = 0; index < points; index++) {
     const bucketTimestamp = queryStart + index * intervalMs;
-    const sample = parseDashboardLatencySample(sampleRows?.[index]);
-    if (!sample || typeof sample !== 'object') {
-      return { timestamp: bucketTimestamp };
-    }
-
-    return {
-      ...sample,
-      sample_timestamp: Number(sample.timestamp),
-      timestamp: bucketTimestamp
-    };
-  });
-
-  return normalizeDashboardLatencyRows(rows, { includeEmpty: true });
+    const sample = parseDashboardLatencySample(sampleRows?.[index]) || {};
+    const sampleTs = Number(sample.timestamp);
+    window.ping.push(dashboardProbePoint(sample, 'ping', bucketTimestamp, sampleTs));
+    window.loss.push(dashboardProbePoint(sample, 'loss', bucketTimestamp, sampleTs));
+  }
+  return window;
 }
 
 export async function getDashboardLatencyHistory(db, servers, options = {}) {
@@ -421,7 +369,8 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
     if (!serverId) continue;
 
     const cached = dashboardLatencyHistoryCache.get(serverId);
-    if (useCache && cached && now - cached.cachedAt < DASHBOARD_LATENCY_WINDOW_CACHE_TTL_MS) {
+    if (useCache && cached && cached.cachedAt >= (options.minimumCachedAt ?? 0) &&
+        now - cached.cachedAt < DASHBOARD_LATENCY_WINDOW_CACHE_TTL_MS) {
       result.set(serverId, cached.window);
       continue;
     }

@@ -425,7 +425,9 @@ export function useServerCardData(props) {
     return {
       ...def,
       label,
-      latestPing: getLatestSeriesValue(pingSeries, props.server[def.pingField]),
+      latestPing: props.server[def.pingField] ?? (
+        normalizeProbeMetricValue(props.server[def.lossField]) === 100 ? null : getLatestSeriesValue(pingSeries, null)
+      ),
       averageLoss: getAverageSeriesValue(lossSeries, props.server[def.lossField]),
       title: hasMeasuredPoint ? '' : `${label} ${trans.value.offline}`,
       points

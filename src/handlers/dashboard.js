@@ -216,13 +216,24 @@ export async function handleServersAPI(request, env, sys) {
   if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
-  markFrontendRealtimeActive();
-  
+  const params = new URL(request.url).searchParams;
+  const latencyAfter = Number(params.get('latency_after'));
+  const historyOnly = Number.isSafeInteger(latencyAfter) && latencyAfter > 0;
+  if (!historyOnly) markFrontendRealtimeActive();
+
   const results = (await getAllServers(env.DB, canViewPrivate)).map(withoutPrivateServerFields);
   const shouldIncludeLatencyHistory = sys.show_three_net_details === 'true';
+  if (historyOnly) {
+    if (!shouldIncludeLatencyHistory) return createSuccessResponse({ servers: [] });
+    const minimumCachedAt = Math.min(Date.now(), latencyAfter);
+    const history = await getDashboardLatencyHistory(env.DB, results, { minimumCachedAt });
+    return createSuccessResponse({ servers: results.map(({ id }) => ({
+      id, ...(history.get(String(id)) || createEmptyLatencyWindow())
+    })) });
+  }
   
   const serverIds = results.map(server => server.id).filter(Boolean);
-  const deferRealtime = new URL(request.url).searchParams.get('realtime') === 'deferred';
+  const deferRealtime = params.get('realtime') === 'deferred';
   const [latestMetricsMap, realtimeState, latencyHistory] = await Promise.all([
     getLatestMetricsForAllServers(env.DB),
     deferRealtime ? Promise.resolve({ latestReportUpdates: [] }) : getRealtimeStateForServers(env, serverIds),

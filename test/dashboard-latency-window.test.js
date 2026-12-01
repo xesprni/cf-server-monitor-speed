@@ -187,10 +187,23 @@ test('dashboard latency history cache is reused for five minutes per server', as
     });
     assert.equal(cached.get('server-cache').ping.at(-1).ct, 30);
 
-    const refreshed = await getDashboardLatencyHistory(db, [server], {
-      now: start + 6 * 60_000
+    const recovered = await getDashboardLatencyHistory(db, [server], {
+      now: start + 4 * 60_000,
+      minimumCachedAt: start + 2 * 60_000
     });
-    assert.equal(refreshed.get('server-cache').ping.at(-1).ct, 90);
+    assert.equal(recovered.get('server-cache').ping.at(-1).ct, 90);
+    assert.equal(recovered.get('server-cache').ping.at(-1).sample_ts, start + 60_000);
+    const covered = await getDashboardLatencyHistory(db, [server], {
+      now: start + 5 * 60_000,
+      minimumCachedAt: start + 2 * 60_000
+    });
+    assert.equal(covered.get('server-cache'), recovered.get('server-cache'));
+
+    const refreshed = await getDashboardLatencyHistory(db, [server], {
+      now: start + 10 * 60_000
+    });
+    assert.equal(refreshed.get('server-cache').ping.find(point => point.sample_ts === start + 60_000).ct, 90);
+    assert.notEqual(refreshed.get('server-cache'), recovered.get('server-cache'));
   } finally {
     await miniflare.dispose();
   }

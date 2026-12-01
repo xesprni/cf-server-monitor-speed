@@ -136,6 +136,19 @@ export const fetchServersAllWithProgress = async (onResult) => {
   return mergedData
 }
 
+export const fetchDashboardProbeHistory = async (apiIndex, after) => {
+  const result = await http.getByIndex(`/api/servers?latency_after=${after}`, apiIndex, {
+    autoRedirect: false,
+    includeTurnstile: false,
+    updateSession: false,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+  })
+  if (result.error || !Array.isArray(result.data?.servers)) {
+    throw new Error('Dashboard probe history unavailable')
+  }
+  return result.data.servers
+}
+
 export const fetchServerDetail = async (id, apiIndex = 0) => {
   const result = await http.getByIndex(`/api/server?id=${id}`, apiIndex)
   if (result.error) return null
